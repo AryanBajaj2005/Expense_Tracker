@@ -2,9 +2,8 @@
 // Expense Tracker - Backend Server (Node.js + Express)
 // ============================================================
 
-require('dotenv').config();
 const express = require('express');
-const mysql = require('mysql2/promise');
+const sqlite3 = require('sqlite3').verbose();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
@@ -23,72 +22,43 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, '../frontend')));
 
 // ──────────────────────────────────────────────
-// Database Setup (MySQL)
+// Database Setup
 // ──────────────────────────────────────────────
-const dbConfig = {
-    host: process.env.DB_HOST || 'localhost',
-    user: process.env.DB_USER || 'root',
-    password: process.env.DB_PASSWORD || 'Aryan',
-    database: process.env.DB_NAME || 'expense',
-    port: process.env.DB_PORT || 3306,
-    dateStrings: true
-};
+const DB_PATH = path.join(__dirname, 'expense_tracker.db');
+const db = new sqlite3.Database(DB_PATH, (err) => {
+    if (err) console.error('DB Error:', err);
+    else console.log('✅ Connected to SQLite database');
+});
 
-let pool;
-
-async function initDB() {
-    try {
-        // Use DATABASE_URL if provided (common in cloud hosting), otherwise use dbConfig
-        if (process.env.DATABASE_URL) {
-            pool = mysql.createPool({
-                uri: process.env.DATABASE_URL,
-                multipleStatements: true,
-                dateStrings: true
-            });
-            console.log('✅ Connected to MySQL database via URL');
-        } else {
-            // First, connect without a database to ensure it exists (Local only)
-            const connection = await mysql.createConnection({
-                host: dbConfig.host,
-                user: dbConfig.user,
-                password: dbConfig.password,
-                port: dbConfig.port
-            });
-            await connection.query(`CREATE DATABASE IF NOT EXISTS ${dbConfig.database}`);
-            await connection.end();
-
-            pool = mysql.createPool({
-                ...dbConfig,
-                multipleStatements: true
-            });
-            console.log('✅ Connected to MySQL database pool');
-        }
-
-        // Initialize tables
-        const schema = fs.readFileSync(path.join(__dirname, 'mysql_schema.sql'), 'utf8');
-        await pool.query(schema);
-        console.log('✅ Database tables verified/created');
-    } catch (err) {
-        console.error('❌ MySQL Initialization Error:', err);
-    }
-}
-initDB();
+// Initialize DB from schema if not already done
+const schemaPath = path.join(__dirname, 'schema.sql');
+const schema = fs.readFileSync(schemaPath, 'utf8');
+db.exec(schema, (err) => {
+    if (err) console.error('Schema error:', err.message);
+    else console.log('✅ Database schema initialized');
+});
 
 // Helper: run query with promise
-const dbRun = async (sql, params = []) => {
-    const [result] = await pool.query(sql, params);
-    return result;
-};
+const dbRun = (sql, params = []) => new Promise((resolve, reject) => {
+    db.run(sql, params, function(err) {
+        if (err) reject(err);
+        else resolve(this);
+    });
+});
 
-const dbAll = async (sql, params = []) => {
-    const [rows] = await pool.query(sql, params);
-    return rows;
-};
+const dbAll = (sql, params = []) => new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+        if (err) reject(err);
+        else resolve(rows);
+    });
+});
 
-const dbGet = async (sql, params = []) => {
-    const [rows] = await pool.query(sql, params);
-    return rows[0];
-};
+const dbGet = (sql, params = []) => new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+        if (err) reject(err);
+        else resolve(row);
+    });
+});
 
 // ──────────────────────────────────────────────
 // Auth Middleware
@@ -124,8 +94,8 @@ app.post('/api/auth/register', async (req, res) => {
             'INSERT INTO users (name, email, password) VALUES (?, ?, ?)',
             [name, email, hash]
         );
-        const token = jwt.sign({ id: result.insertId }, JWT_SECRET, { expiresIn: '7d' });
-        res.json({ token, user: { id: result.insertId, name, email } });
+        const token = jwt.sign({ id: result.lastID }, JWT_SECRET, { expiresIn: '7d' });
+        res.json({ token, user: { id: result.lastID, name, email } });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -178,10 +148,7 @@ app.get('/api/transactions', authenticate, async (req, res) => {
 
     try {
         const rows = await dbAll(sql, params);
-        console.log(`Fetched ${rows.length} transactions for user ${req.userId}`);
-        // Ensure amounts are numbers
-        const formattedRows = rows.map(r => ({ ...r, amount: parseFloat(r.amount) }));
-        res.json(formattedRows);
+        res.json(rows);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -198,8 +165,8 @@ app.post('/api/transactions', authenticate, async (req, res) => {
             'INSERT INTO transactions (user_id, amount, type, category, description, date) VALUES (?, ?, ?, ?, ?, ?)',
             [req.userId, parseFloat(amount), type, category, description || '', date]
         );
-        const row = await dbGet('SELECT * FROM transactions WHERE id = ?', [result.insertId]);
-        res.json({ ...row, amount: parseFloat(row.amount) });
+        const row = await dbGet('SELECT * FROM transactions WHERE id = ?', [result.lastID]);
+        res.json(row);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -214,7 +181,7 @@ app.put('/api/transactions/:id', authenticate, async (req, res) => {
             [parseFloat(amount), type, category, description || '', date, req.params.id, req.userId]
         );
         const row = await dbGet('SELECT * FROM transactions WHERE id = ?', [req.params.id]);
-        res.json({ ...row, amount: parseFloat(row.amount) });
+        res.json(row);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -269,7 +236,7 @@ app.get('/api/dashboard', authenticate, async (req, res) => {
         );
         // Monthly trend (last 6 months)
         const trend = await dbAll(
-            "SELECT DATE_FORMAT(date, '%Y-%m') as month, SUM(CASE WHEN type='expense' THEN amount ELSE 0 END) as expenses, SUM(CASE WHEN type='income' THEN amount ELSE 0 END) as income FROM transactions WHERE user_id=? GROUP BY DATE_FORMAT(date, '%Y-%m') ORDER BY month DESC LIMIT 6",
+            "SELECT strftime('%Y-%m', date) as month, SUM(CASE WHEN type='expense' THEN amount ELSE 0 END) as expenses, SUM(CASE WHEN type='income' THEN amount ELSE 0 END) as income FROM transactions WHERE user_id=? GROUP BY strftime('%Y-%m', date) ORDER BY month DESC LIMIT 6",
             [req.userId]
         );
         // Recent transactions
@@ -278,22 +245,15 @@ app.get('/api/dashboard', authenticate, async (req, res) => {
             [req.userId]
         );
 
-        // Ensure amounts are numbers for recent transactions
-        const formattedRecent = recent.map(r => ({ ...r, amount: parseFloat(r.amount) }));
-
         res.json({
-            totalIncome: parseFloat(incRow.total),
-            totalExpenses: parseFloat(expRow.total),
-            balance: parseFloat(incRow.total) - parseFloat(expRow.total),
-            monthExpenses: parseFloat(monthExpRow.total),
-            budget: budget ? parseFloat(budget.amount) : null,
-            categoryBreakdown: categoryData.map(c => ({ ...c, total: parseFloat(c.total) })),
-            monthlyTrend: trend.reverse().map(t => ({ 
-                ...t, 
-                expenses: parseFloat(t.expenses), 
-                income: parseFloat(t.income) 
-            })),
-            recentTransactions: formattedRecent
+            totalIncome: incRow.total,
+            totalExpenses: expRow.total,
+            balance: incRow.total - expRow.total,
+            monthExpenses: monthExpRow.total,
+            budget: budget ? budget.amount : null,
+            categoryBreakdown: categoryData,
+            monthlyTrend: trend.reverse(),
+            recentTransactions: recent
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -322,7 +282,7 @@ app.post('/api/budgets', authenticate, async (req, res) => {
 
     try {
         await dbRun(
-            'INSERT INTO budgets (user_id, amount, month) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE amount=VALUES(amount)',
+            'INSERT INTO budgets (user_id, amount, month) VALUES (?, ?, ?) ON CONFLICT(user_id, month) DO UPDATE SET amount=excluded.amount',
             [req.userId, parseFloat(amount), month]
         );
         const row = await dbGet('SELECT * FROM budgets WHERE user_id=? AND month=?', [req.userId, month]);
@@ -358,7 +318,7 @@ app.post('/api/categories', authenticate, async (req, res) => {
             'INSERT INTO categories (user_id, name, icon, color) VALUES (?, ?, ?, ?)',
             [req.userId, name, icon || '📦', color || '#6366f1']
         );
-        const row = await dbGet('SELECT * FROM categories WHERE id=?', [result.insertId]);
+        const row = await dbGet('SELECT * FROM categories WHERE id=?', [result.lastID]);
         res.json(row);
     } catch (err) {
         res.status(500).json({ error: err.message });
