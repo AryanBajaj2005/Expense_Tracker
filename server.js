@@ -328,8 +328,29 @@ app.post('/api/categories', authenticate, async (req, res) => {
 // ──────────────────────────────────────────────
 // Serve index.html for all frontend routes
 // ──────────────────────────────────────────────
+// Static Files & Routing
+// ──────────────────────────────────────────────
+const frontendPaths = [
+    path.join(__dirname, 'frontend'),
+    path.join(__dirname, '../frontend'),
+    path.join(__dirname, '..'),
+    __dirname
+];
+
+frontendPaths.forEach(p => {
+    if (fs.existsSync(p) && fs.existsSync(path.join(p, 'index.html'))) {
+        app.use(express.static(p));
+    }
+});
+
 app.get('*', (req, res) => {
-    res.sendFile(path.join(__dirname, '../frontend/index.html'));
+    for (let p of frontendPaths) {
+        const indexPath = path.join(p, 'index.html');
+        if (fs.existsSync(indexPath)) {
+            return res.sendFile(indexPath);
+        }
+    }
+    res.status(404).send('<h1>Frontend Not Found</h1><p>The server is running, but it cannot find your index.html file. Please check your file structure on GitHub.</p>');
 });
 
 // ──────────────────────────────────────────────
